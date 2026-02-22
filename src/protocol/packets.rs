@@ -17,6 +17,10 @@ pub const PACKET_S2C_CHUNK_DATA: u8 = 0x30;
 pub const PACKET_C2S_REQUEST_CHUNK: u8 = 0x31;
 pub const PACKET_C2S_CHAT_MESSAGE: u8 = 0x40;
 pub const PACKET_S2C_CHAT_MESSAGE: u8 = 0x41;
+pub const PACKET_C2S_ATTACK: u8 = 0x50;
+pub const PACKET_S2C_HEALTH_UPDATE: u8 = 0x51;
+pub const PACKET_S2C_PLAYER_DIED: u8 = 0x52;
+pub const PACKET_S2C_PLAYER_RESPAWN: u8 = 0x53;
 pub const PACKET_C2S_PING: u8 = 0x70;
 pub const PACKET_S2C_PONG: u8 = 0x71;
 
@@ -27,6 +31,7 @@ pub enum ClientPacket {
     PlayerPosition { x: f32, y: f32, z: f32, yaw: f32, pitch: f32 },
     BlockChange { x: i32, y: i32, z: i32, block_id: u8 },
     ChatMessage { message: String },
+    Attack { target_id: u32 },
     Ping,
 }
 
@@ -78,6 +83,20 @@ pub enum ServerPacket {
         username: String,
         message: String,
     },
+    HealthUpdate {
+        player_id: u32,
+        health: f32,
+    },
+    PlayerDied {
+        player_id: u32,
+        killer_id: u32,
+    },
+    PlayerRespawn {
+        player_id: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    },
     Pong,
 }
 
@@ -127,6 +146,10 @@ impl ClientPacket {
                 let message = String::from_utf8(msg_buf)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 Ok(Self::ChatMessage { message })
+            }
+            PACKET_C2S_ATTACK => {
+                let target_id = cursor.read_u32::<BigEndian>()?;
+                Ok(Self::Attack { target_id })
             }
             PACKET_C2S_PING => Ok(Self::Ping),
             _ => Err(io::Error::new(
@@ -228,6 +251,31 @@ impl ServerPacket {
                 payload.write_all(username.as_bytes())?;
                 payload.write_u8(message.len() as u8)?;
                 payload.write_all(message.as_bytes())?;
+            }
+            Self::HealthUpdate { player_id, health } => {
+                payload.write_u8(PACKET_S2C_HEALTH_UPDATE)?;
+                payload.write_u32::<BigEndian>(*player_id)?;
+                payload.write_f32::<BigEndian>(*health)?;
+            }
+            Self::PlayerDied {
+                player_id,
+                killer_id,
+            } => {
+                payload.write_u8(PACKET_S2C_PLAYER_DIED)?;
+                payload.write_u32::<BigEndian>(*player_id)?;
+                payload.write_u32::<BigEndian>(*killer_id)?;
+            }
+            Self::PlayerRespawn {
+                player_id,
+                x,
+                y,
+                z,
+            } => {
+                payload.write_u8(PACKET_S2C_PLAYER_RESPAWN)?;
+                payload.write_u32::<BigEndian>(*player_id)?;
+                payload.write_f32::<BigEndian>(*x)?;
+                payload.write_f32::<BigEndian>(*y)?;
+                payload.write_f32::<BigEndian>(*z)?;
             }
             Self::Pong => {
                 payload.write_u8(PACKET_S2C_PONG)?;

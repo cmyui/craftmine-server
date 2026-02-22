@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -14,6 +15,11 @@ use crate::protocol::packets::{ClientPacket, ServerPacket};
 use crate::world::chunk;
 use crate::world::generation;
 use crate::world::manager::WorldManager;
+
+const ATTACK_DAMAGE: f32 = 4.0;
+const ATTACK_RANGE: f32 = 5.0;
+const ATTACK_COOLDOWN_SECS: f64 = 0.5;
+const RESPAWN_DELAY_SECS: u64 = 3;
 
 struct ConnectedPlayer {
     player: Player,
@@ -53,6 +59,13 @@ impl GameServer {
         for (_, connected) in &self.players {
             connected.sender.send(packet);
         }
+    }
+
+    fn spawn_position(&self) -> (f32, f32, f32) {
+        let spawn_x = 12.0 * chunk::SIZE as f32;
+        let spawn_z = 12.0 * chunk::SIZE as f32;
+        let surface_y = generation::get_surface_height(spawn_x, spawn_z, self.world.seed());
+        (spawn_x, (surface_y + 2) as f32, spawn_z)
     }
 
     fn add_player(&mut self, player: Player, sender: ConnectionSender) {
@@ -106,10 +119,8 @@ pub async fn handle_connection(
         }
 
         let id = game.allocate_player_id();
-        let spawn_x = 12.0 * chunk::SIZE as f32;
-        let spawn_z = 12.0 * chunk::SIZE as f32;
-        let surface_y = generation::get_surface_height(spawn_x, spawn_z, game.world.seed());
-        let player = Player::new(id, username, spawn_x, (surface_y + 2) as f32, spawn_z);
+        let (spawn_x, spawn_y, spawn_z) = game.spawn_position();
+        let player = Player::new(id, username, spawn_x, spawn_y, spawn_z);
 
         // Send HelloAck to the new player
         sender.send(&ServerPacket::HelloAck {
@@ -168,7 +179,7 @@ pub async fn handle_connection(
 async fn handle_packets(
     reader: &mut ConnectionReader,
     sender: &ConnectionSender,
-    game: &Arc<Mutex<GameServer>>,
+    game_ref: &Arc<Mutex<GameServer>>,
     player_id: u32,
 ) -> io::Result<()> {
     loop {
@@ -177,7 +188,7 @@ async fn handle_packets(
             ClientPacket::RequestChunk { chunk_x, chunk_z } => {
                 tracing::debug!("Chunk request ({chunk_x}, {chunk_z})");
 
-                let game = Arc::clone(game);
+                let game = Arc::clone(game_ref);
                 let sender = sender.clone();
                 tokio::spawn(async move {
                     if let Err(e) = generate_and_send_chunk(game, sender, chunk_x, chunk_z).await {
@@ -186,7 +197,7 @@ async fn handle_packets(
                 });
             }
             ClientPacket::PlayerPosition { x, y, z, yaw, pitch } => {
-                let mut game = game.lock().await;
+                let mut game = game_ref.lock().await;
                 if let Some(connected) = game.players.get_mut(&player_id) {
                     connected.player.x = x;
                     connected.player.y = y;
@@ -205,7 +216,7 @@ async fn handle_packets(
                 game.broadcast_except(player_id, &pos_packet);
             }
             ClientPacket::BlockChange { x, y, z, block_id } => {
-                let mut game = game.lock().await;
+                let mut game = game_ref.lock().await;
                 if y >= 0 && y < chunk::HEIGHT as i32 {
                     game.world.set_block(x, y, z, block_id);
                     let block_packet = ServerPacket::BlockChange { x, y, z, block_id };
@@ -213,7 +224,7 @@ async fn handle_packets(
                 }
             }
             ClientPacket::ChatMessage { message } => {
-                let game = game.lock().await;
+                let game = game_ref.lock().await;
                 let username = game
                     .players
                     .get(&player_id)
@@ -227,6 +238,132 @@ async fn handle_packets(
                 };
                 game.broadcast_all(&chat_packet);
             }
+            ClientPacket::Attack { target_id } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+
+                let mut game = game_ref.lock().await;
+
+                // Validate attacker state
+                let attacker_dead = game
+                    .players
+                    .get(&player_id)
+                    .map(|cp| cp.player.dead)
+                    .unwrap_or(true);
+                if attacker_dead {
+                    continue;
+                }
+
+                let last_attack = game
+                    .players
+                    .get(&player_id)
+                    .map(|cp| cp.player.last_attack_time)
+                    .unwrap_or(now);
+                if now - last_attack < ATTACK_COOLDOWN_SECS {
+                    continue;
+                }
+
+                // Get attacker position
+                let (ax, ay, az) = match game.players.get(&player_id) {
+                    Some(cp) => (cp.player.x, cp.player.y, cp.player.z),
+                    None => continue,
+                };
+
+                // Get target state
+                let (tx, ty, tz, target_alive) = match game.players.get(&target_id) {
+                    Some(cp) => (cp.player.x, cp.player.y, cp.player.z, !cp.player.dead),
+                    None => continue,
+                };
+
+                if !target_alive {
+                    continue;
+                }
+
+                // Check distance
+                let dx = ax - tx;
+                let dy = ay - ty;
+                let dz = az - tz;
+                let dist: f32 = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist > ATTACK_RANGE {
+                    continue;
+                }
+
+                // Update attacker cooldown
+                if let Some(cp) = game.players.get_mut(&player_id) {
+                    cp.player.last_attack_time = now;
+                }
+
+                // Apply damage
+                let (new_health, target_username) = {
+                    let target = &mut game.players.get_mut(&target_id).unwrap().player;
+                    target.health -= ATTACK_DAMAGE;
+                    if target.health < 0.0 {
+                        target.health = 0.0;
+                    }
+                    (target.health, target.username.clone())
+                };
+
+                let attacker_username = game
+                    .players
+                    .get(&player_id)
+                    .map(|cp| cp.player.username.clone())
+                    .unwrap_or_default();
+
+                tracing::info!(
+                    "{attacker_username} hit {target_username} for {ATTACK_DAMAGE} damage (health: {new_health})"
+                );
+
+                // Broadcast health update
+                game.broadcast_all(&ServerPacket::HealthUpdate {
+                    player_id: target_id,
+                    health: new_health,
+                });
+
+                // TODO: Calculate and broadcast knockback
+
+                // Handle death
+                if new_health <= 0.0 {
+                    if let Some(cp) = game.players.get_mut(&target_id) {
+                        cp.player.dead = true;
+                    }
+
+                    tracing::info!("{target_username} was killed by {attacker_username}");
+
+                    game.broadcast_all(&ServerPacket::PlayerDied {
+                        player_id: target_id,
+                        killer_id: player_id,
+                    });
+
+                    // Spawn respawn task
+                    let game_clone = Arc::clone(game_ref);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(RESPAWN_DELAY_SECS)).await;
+                        let mut game = game_clone.lock().await;
+
+                        let (spawn_x, spawn_y, spawn_z) = game.spawn_position();
+
+                        if let Some(cp) = game.players.get_mut(&target_id) {
+                            cp.player.health = 20.0;
+                            cp.player.dead = false;
+                            cp.player.x = spawn_x;
+                            cp.player.y = spawn_y;
+                            cp.player.z = spawn_z;
+                        }
+
+                        game.broadcast_all(&ServerPacket::PlayerRespawn {
+                            player_id: target_id,
+                            x: spawn_x,
+                            y: spawn_y,
+                            z: spawn_z,
+                        });
+
+                        tracing::info!("{target_username} respawned");
+                    });
+                }
+            }
+            // TODO: Server-side position validation (anti-fly, speed checks)
             ClientPacket::Ping => {
                 sender.send(&ServerPacket::Pong);
             }
