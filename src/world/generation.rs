@@ -85,6 +85,17 @@ pub fn generate_chunk(chunk_x: i32, chunk_z: i32, seed: i32) -> Chunk {
     chunk
 }
 
+pub fn get_surface_height(world_x: f32, world_z: f32, seed: i32) -> i32 {
+    let mut noise = FastNoise::new();
+    noise.set_seed(seed);
+    noise.set_frequency(0.00835);
+    noise.set_fractal_octaves(16);
+
+    let noise_value = noise.get_noise_2d(world_x, world_z);
+    let terrain_height = (noise_value + 1.0) * 50.0 * 0.65;
+    terrain_height as i32 + (SEA_LEVEL - 30)
+}
+
 fn gen_heightmap(heightmap: &mut [f32], chunk_x: i32, chunk_z: i32, seed: i32) {
     let mut noise = FastNoise::new();
     noise.set_seed(seed);

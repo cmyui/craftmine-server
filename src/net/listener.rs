@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use tracing;
 
 use crate::game::server::GameServer;
-use crate::net::connection::Connection;
+use crate::net::connection;
 
 pub async fn start(game: Arc<Mutex<GameServer>>, port: u16) -> io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
@@ -18,8 +18,8 @@ pub async fn start(game: Arc<Mutex<GameServer>>, port: u16) -> io::Result<()> {
 
         let game = Arc::clone(&game);
         tokio::spawn(async move {
-            let mut conn = Connection::new(stream);
-            if let Err(e) = crate::game::server::handle_connection(&mut conn, &game).await {
+            let (reader, sender) = connection::split_connection(stream);
+            if let Err(e) = crate::game::server::handle_connection(reader, sender, &game).await {
                 tracing::warn!("Connection from {addr} ended: {e}");
             }
         });
