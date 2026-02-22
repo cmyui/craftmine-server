@@ -15,6 +15,8 @@ pub const PACKET_C2S_BLOCK_CHANGE: u8 = 0x20;
 pub const PACKET_S2C_BLOCK_CHANGE: u8 = 0x21;
 pub const PACKET_S2C_CHUNK_DATA: u8 = 0x30;
 pub const PACKET_C2S_REQUEST_CHUNK: u8 = 0x31;
+pub const PACKET_C2S_CHAT_MESSAGE: u8 = 0x40;
+pub const PACKET_S2C_CHAT_MESSAGE: u8 = 0x41;
 pub const PACKET_C2S_PING: u8 = 0x70;
 pub const PACKET_S2C_PONG: u8 = 0x71;
 
@@ -24,6 +26,7 @@ pub enum ClientPacket {
     RequestChunk { chunk_x: i32, chunk_z: i32 },
     PlayerPosition { x: f32, y: f32, z: f32, yaw: f32, pitch: f32 },
     BlockChange { x: i32, y: i32, z: i32, block_id: u8 },
+    ChatMessage { message: String },
     Ping,
 }
 
@@ -70,6 +73,11 @@ pub enum ServerPacket {
         chunk_z: i32,
         compressed_data: Vec<u8>,
     },
+    ChatMessage {
+        player_id: u32,
+        username: String,
+        message: String,
+    },
     Pong,
 }
 
@@ -111,6 +119,14 @@ impl ClientPacket {
                 let z = cursor.read_i32::<BigEndian>()?;
                 let block_id = cursor.read_u8()?;
                 Ok(Self::BlockChange { x, y, z, block_id })
+            }
+            PACKET_C2S_CHAT_MESSAGE => {
+                let msg_len = cursor.read_u8()? as usize;
+                let mut msg_buf = vec![0u8; msg_len];
+                cursor.read_exact(&mut msg_buf)?;
+                let message = String::from_utf8(msg_buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(Self::ChatMessage { message })
             }
             PACKET_C2S_PING => Ok(Self::Ping),
             _ => Err(io::Error::new(
@@ -200,6 +216,18 @@ impl ServerPacket {
                 payload.write_i32::<BigEndian>(*chunk_x)?;
                 payload.write_i32::<BigEndian>(*chunk_z)?;
                 payload.write_all(compressed_data)?;
+            }
+            Self::ChatMessage {
+                player_id,
+                username,
+                message,
+            } => {
+                payload.write_u8(PACKET_S2C_CHAT_MESSAGE)?;
+                payload.write_u32::<BigEndian>(*player_id)?;
+                payload.write_u8(username.len() as u8)?;
+                payload.write_all(username.as_bytes())?;
+                payload.write_u8(message.len() as u8)?;
+                payload.write_all(message.as_bytes())?;
             }
             Self::Pong => {
                 payload.write_u8(PACKET_S2C_PONG)?;
