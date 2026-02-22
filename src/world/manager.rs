@@ -26,6 +26,14 @@ impl WorldManager {
             .or_insert_with(|| generation::generate_chunk(chunk_x, chunk_z, self.seed))
     }
 
+    pub fn get_chunk(&self, chunk_x: i32, chunk_z: i32) -> Option<&Chunk> {
+        self.chunks.get(&(chunk_x, chunk_z))
+    }
+
+    pub fn insert_chunk(&mut self, chunk_x: i32, chunk_z: i32, chunk: Chunk) {
+        self.chunks.entry((chunk_x, chunk_z)).or_insert(chunk);
+    }
+
     pub fn set_block(&mut self, world_x: i32, world_y: i32, world_z: i32, block_id: u8) -> bool {
         if world_y < 0 || world_y >= chunk::HEIGHT as i32 {
             return false;

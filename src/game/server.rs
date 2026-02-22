@@ -149,21 +149,12 @@ async fn handle_packets(
             ClientPacket::RequestChunk { chunk_x, chunk_z } => {
                 tracing::debug!("Chunk request ({chunk_x}, {chunk_z})");
 
-                // Copy block_ids while locked, compress after releasing the lock
-                let block_ids = {
-                    let mut game = game.lock().await;
-                    let chunk = game.world.get_or_generate_chunk(chunk_x, chunk_z);
-                    chunk.block_ids.clone()
-                };
-
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(block_ids.as_ref())?;
-                let compressed = encoder.finish()?;
-
-                sender.send(&ServerPacket::ChunkData {
-                    chunk_x,
-                    chunk_z,
-                    compressed_data: compressed,
+                let game = Arc::clone(game);
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = generate_and_send_chunk(game, sender, chunk_x, chunk_z).await {
+                        tracing::warn!("Failed to send chunk ({chunk_x}, {chunk_z}): {e}");
+                    }
                 });
             }
             ClientPacket::PlayerPosition { x, y, z, yaw, pitch } => {
@@ -201,4 +192,56 @@ async fn handle_packets(
             }
         }
     }
+}
+
+async fn generate_and_send_chunk(
+    game: Arc<Mutex<GameServer>>,
+    sender: ConnectionSender,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> io::Result<()> {
+    // Check cache first (brief lock)
+    let cached_block_ids = {
+        let game = game.lock().await;
+        game.world
+            .get_chunk(chunk_x, chunk_z)
+            .map(|c| c.block_ids.clone())
+    };
+
+    let block_ids = match cached_block_ids {
+        Some(ids) => ids,
+        None => {
+            // Generate outside the lock on the blocking thread pool
+            let seed = game.lock().await.world.seed();
+            let chunk = tokio::task::spawn_blocking(move || {
+                generation::generate_chunk(chunk_x, chunk_z, seed)
+            })
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+            let ids = chunk.block_ids.clone();
+
+            // Insert into cache (brief lock)
+            game.lock().await.world.insert_chunk(chunk_x, chunk_z, chunk);
+
+            ids
+        }
+    };
+
+    // Compress on the blocking thread pool
+    let compressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(block_ids.as_ref())?;
+        encoder.finish()
+    })
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))??;
+
+    sender.send(&ServerPacket::ChunkData {
+        chunk_x,
+        chunk_z,
+        compressed_data: compressed,
+    });
+
+    Ok(())
 }
