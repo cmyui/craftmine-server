@@ -49,6 +49,12 @@ impl GameServer {
         }
     }
 
+    fn broadcast_all(&self, packet: &ServerPacket) {
+        for (_, connected) in &self.players {
+            connected.sender.send(packet);
+        }
+    }
+
     fn add_player(&mut self, player: Player, sender: ConnectionSender) {
         self.players.insert(player.id, ConnectedPlayer { player, sender });
     }
@@ -72,11 +78,33 @@ pub async fn handle_connection(
         return Ok(());
     };
 
+    // Validate username
+    if username.is_empty() || username.len() > 16 {
+        sender.send(&ServerPacket::Reject {
+            reason: "Username must be 1-16 characters".to_string(),
+        });
+        return Ok(());
+    }
+
     tracing::info!("Player '{username}' joining");
 
     let player_id;
     {
         let mut game = game.lock().await;
+
+        // Check for duplicate username (case-insensitive)
+        let username_lower = username.to_lowercase();
+        let duplicate = game
+            .players
+            .values()
+            .any(|cp| cp.player.username.to_lowercase() == username_lower);
+        if duplicate {
+            sender.send(&ServerPacket::Reject {
+                reason: "Username already taken".to_string(),
+            });
+            return Ok(());
+        }
+
         let id = game.allocate_player_id();
         let spawn_x = 12.0 * chunk::SIZE as f32;
         let spawn_z = 12.0 * chunk::SIZE as f32;
@@ -183,6 +211,21 @@ async fn handle_packets(
                     let block_packet = ServerPacket::BlockChange { x, y, z, block_id };
                     game.broadcast_except(player_id, &block_packet);
                 }
+            }
+            ClientPacket::ChatMessage { message } => {
+                let game = game.lock().await;
+                let username = game
+                    .players
+                    .get(&player_id)
+                    .map(|cp| cp.player.username.clone())
+                    .unwrap_or_default();
+                tracing::info!("<{username}> {message}");
+                let chat_packet = ServerPacket::ChatMessage {
+                    player_id,
+                    username,
+                    message,
+                };
+                game.broadcast_all(&chat_packet);
             }
             ClientPacket::Ping => {
                 sender.send(&ServerPacket::Pong);
