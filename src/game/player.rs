@@ -1,0 +1,21 @@
+pub struct Player {
+    pub id: u32,
+    pub username: String,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub health: f32,
+}
+
+impl Player {
+    pub fn new(id: u32, username: String, spawn_x: f32, spawn_y: f32, spawn_z: f32) -> Self {
+        Self {
+            id,
+            username,
+            x: spawn_x,
+            y: spawn_y,
+            z: spawn_z,
+            health: 20.0,
+        }
+    }
+}
